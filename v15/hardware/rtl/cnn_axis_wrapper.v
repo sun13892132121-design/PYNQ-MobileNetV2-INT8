@@ -1,0 +1,526 @@
+`timescale 1ns/1ps
+// 可变形状四路整数算子引擎：PS仅做分块、补零和搬运，所有算术在PL。
+// 卷积输出固定4通道/块，DW按4个通道依次取数；FC为5组共20物理路，19有效。
+// 输入CHW小端打包，权重G,IC,KY,KX,LANE。每个任务16个头字。
+module cnn_axis_wrapper(
+ input wire clk,resetn,soft_reset,arm,
+ input wire[31:0]s_data,input wire[3:0]s_keep,input wire s_last,s_valid,output wire s_ready,
+ output wire[31:0]m_data,output wire[3:0]m_keep,output wire m_last,m_valid,input wire m_ready,
+ output wire[31:0]status,output reg[31:0]core_cycles,run_cycles,load_cycles,tx_cycles,stall_cycles,rx_words,tx_words,
+ output wire[31:0]argmax,output reg[31:0]error_code,job_count
+);
+ localparam IDLE=0,HDR=1,DECODE=2,ACT=3,WEIGHT=4,BIAS=5,MULT=6,SHIFT=7,
+ INIT=8,READ=9,MAC=10,REQ=11,RWAIT=12,OUT=13,NEXT=14,
+ VREAD=15,VWAIT=16,VREQ=17,VWAITQ=18,VREQB=19,VWAITB=20,VSUM=21,VFINAL=22,
+ GREAD=23,GADD=24,GOUT=25,ARGOUT=26,EREAD=27,EOUT=28,ERROR=29;
+ reg[5:0]state;reg[31:0]head[0:15];reg[4:0]hi;
+ reg[3:0]opcode;reg[15:0]act_need,weight_need,idx,plane,area,gpos;
+ reg[10:0]cin,ic;reg[5:0]cout,group_id;reg[8:0]iw,ih,ow,oh,x,y;
+ reg[1:0]kernel,stride,kx,ky,dwlane;reg relu6;
+ reg[17:0]channel_base;reg[1:0]byte_sel;
+ reg signed[31:0]accum[0:3],vec_a[0:3],vec_b[0:3];
+ reg[31:0]qword[0:3],packed_out,vec_word_a,vec_word_b;
+ reg[2:0]emit_lane;reg[31:0]vec_index;reg[15:0]gindex;
+ reg signed[31:0]gap_acc,gap_result,best_score;reg[4:0]best_class;reg done;
+ wire [31:0] act_read,weight_read;
+ (* ram_style="distributed" *)reg signed[31:0]bias_mem[0:31];
+ (* ram_style="distributed" *)reg[31:0]mult_mem[0:31];
+ (* ram_style="distributed" *)reg[5:0]shift_mem[0:31];
+ // V6 opcode 8: four adjacent pixels by four outputs per cycle.
+ // Opcode 9: an input word packs the four depthwise channels of one pixel.
+  wire fused=opcode==12;
+ wire wide=opcode==10||fused; wire pw4=opcode==8, dw4=opcode==9;
+ reg signed [31:0] extra[0:11];
+ wire [311:0] more;
+ genvar px;
+ generate for(px=0;px<3;px=px+1)begin:spatial
+  wire signed [17:0] av={{10{act_read[px*8+15]}},act_read[px*8+8+:8]};
+  mac_array u_parallel(.activation(av),.weights(weight_read),.products(more[px*104+:104]));
+ end endgenerate
+ wire fc=opcode==5,dw=opcode==7,addop=opcode==2;
+ wire[5:0]oc_base={group_id[3:0],2'b00};
+ reg[17:0] raster;
+ wire [17:0] rowadd=ky==0?18'd0:ky==1?{9'd0,iw}:{8'd0,iw,1'b0};
+ wire[17:0]byte_address=channel_base+raster+rowadd+kx;
+ always @(posedge clk) if(state==INIT)raster<=(y*iw+x)*stride;
+ wire[14:0]act_address=(state==READ)?(fc?{4'b0,ic}:dw4?byte_address[14:0]:byte_address[16:2]):
+   (state==VREAD)?vec_index[14:0]:(state==VWAIT)?(vec_index+head[13]):
+   (state==GREAD)?gindex[14:0]:idx[14:0];
+ // V4 pointwise: successive groups reuse act_mem and advance by cin weight words.
+ wire grouped = pw4 || fc || (opcode==0 && kernel==1);
+ wire[13:0]waddr=grouped?(group_id*cin+ic):(dw||dw4)?(ky*3+kx):((kernel==1)?ic:(ic*9+ky*3+kx));
+ wire[7:0]act_byte=act_read>>{byte_sel,3'b000};
+ wire signed[17:0]activation=fc?$signed(act_read[17:0]):$signed({{10{act_byte[7]}},act_byte});
+ wire stream_mac=(state==MAC)&&(fc||(!dw&&kernel==1));
+ wire[17:0]next_byte_address=channel_base+plane+raster;
+ wire[14:0]next_act_address=fc?({4'b0,ic}+15'd1):next_byte_address[16:2];
+ wire[13:0]next_weight_address=waddr+14'd1;
+ wire[103:0]products;
+ mac_array u_mac(.activation(activation),.weights(weight_read),.products(products));
+ wire rq_valid[0:3];wire signed[31:0]rq_value[0:3];
+ wire [31:0] rq_packed;
+ // Streaming output queue. Reserve 32 entries for all in-flight arithmetic.
+ localparam WIN=32, DOT=33, FLOAD=34, FSET=35, VPIPE=36;
+ // V15. PW writes its exact clipped INT8 output to the otherwise idle
+ // 32K-word activation BRAM. Use the original DW and quantization pipes
+ // once per group and expose only the final group boundary as TLAST.
+ (* ram_style="distributed" *) reg [31:0] dw_params[0:255];
+ reg [2:0] fg;
+ reg [3:0] fgroups;
+ reg [4:0] fi;
+ wire [31:0] param_word=dw_params[{fg,fi}];
+ wire mid_store=fused && state==DOT;
+ wire last_group=!fused || ({1'b0,fg}+4'd1==fgroups);
+ reg [8:0] fx,fy;
+ reg [14:0] faddr;
+ reg virtual_pad;
+ wire fpad=fx==0 || (stride==1 && fx==iw-1) ||
+           (head[13][1] && fy==0) || (head[13][2] && fy==ih-1);
+ wire [31:0] raster_word=(fused && virtual_pad)?32'd0:act_read;
+ wire [9:0] padded_h={1'b0,ih}+head[13][1]+head[13][2];
+ wire [9:0] header_h={1'b0,head[6][8:0]}+head[13][1]+head[13][2];
+ wire vp=state==VPIPE;
+
+ wire [127:0] vacc; wire [1:0] vcoeff;
+ wire vissue,vfinal,vread;wire [14:0] vaddr;
+ wire [127:0] vresult={rq_value[3],rq_value[2],rq_value[1],rq_value[0]};
+ wire flow=state==WIN||state==DOT||vp;
+ wire stem9=opcode==11;
+ reg [31:0] outq[0:63];
+ reg [5:0] qp,qr;
+ reg [6:0] used;
+ reg [15:0] sent,expected,pixel_count;
+ wire pop=flow&&used!=0&&(m_ready||mid_store);
+ wire push=flow&&rq_valid[0]&&(!vp||vfinal);
+ wire room=used<32;
+ reg exhausted;
+ add_pipeline add3(.clk(clk),.enable(vp && !soft_reset && resetn),.room(room),
+   .nwords(head[13][14:0]),.rd(vread),.addr(vaddr),.data(act_read),
+   .issue(vissue),.acc(vacc),.coeff(vcoeff),.result(vresult),.final_valid(vfinal));
+
+ // Two row delays generate a 3x3 window from a raster scan.
+ reg [31:0] row0[0:511],row1[0:511],tap9[0:8],kw9[0:26];
+ reg [8:0] col,line;
+ reg [14:0] ra9;
+ wire scan=state==WIN&&!exhausted&&room;
+ reg sampled,active9;
+ wire in_window=col>=2&&line>=2&&(stride==1||(!col[0]&&!line[0]));
+ always @(posedge clk) begin
+  if(state==WEIGHT&&s_valid&&idx<27)kw9[idx[4:0]]<=s_data;
+  if(state==FSET&&fi<9)kw9[fi]<=param_word;
+  if(sampled)begin
+   row0[col]<=raster_word;row1[col]<=row0[col];
+   tap9[0]<=tap9[1];tap9[1]<=tap9[2];tap9[2]<=row1[col];
+   tap9[3]<=tap9[4];tap9[4]<=tap9[5];tap9[5]<=row0[col];
+   tap9[6]<=tap9[7];tap9[7]<=tap9[8];tap9[8]<=raster_word;
+  end
+ end
+ reg [5:0] stv;
+ wire [127:0] winacc;
+ genvar g9,k9;
+ generate for(g9=0;g9<4;g9=g9+1)begin:window_lanes
+  reg signed [15:0] prod[0:26];
+  reg signed [17:0] s2[0:13];
+  reg signed [19:0] s4[0:6];
+  reg signed [20:0] s8[0:3];
+  reg signed [21:0] s16[0:1];
+  reg signed [22:0] s27;
+  for(k9=0;k9<27;k9=k9+1)begin:mults
+   wire signed [7:0] din=(k9<9&&!stem9)?tap9[k9%9][8*g9+:8]:tap9[k9%9][8*(k9/9)+:8];
+   wire signed [7:0] coef=kw9[k9][8*g9+:8];
+   (* use_dsp="yes" *) wire signed [15:0] product=din*coef;
+   always @(posedge clk) if(active9)prod[k9]<=(k9>=9&&!stem9)?16'sd0:product;
+  end
+  integer a9;
+  always @(posedge clk)begin
+   for(a9=0;a9<13;a9=a9+1)s2[a9]<=prod[2*a9]+prod[2*a9+1];
+   s2[13]<=prod[26];
+   for(a9=0;a9<7;a9=a9+1)s4[a9]<=s2[2*a9]+s2[2*a9+1];
+   for(a9=0;a9<3;a9=a9+1)s8[a9]<=s4[2*a9]+s4[2*a9+1];
+   s8[3]<=s4[6]; s16[0]<=s8[0]+s8[1];s16[1]<=s8[2]+s8[3];
+   s27<=s16[0]+s16[1];
+  end
+  assign winacc[g9*32+:32]={{9{s27[22]}},s27};
+ end endgenerate
+
+ // Four channels x four positions x four output lanes.
+ // A new dot product begins immediately after the preceding final input.
+ reg [12:0] rdpos,basepos;
+ reg [10:0] wtpos,wtbase,ci9;
+ reg [2:0] grp,g0,g1,g2,g3,go9;
+ reg [2:0] cooldown;
+ reg rv,first9,end9,v1,v2;
+ reg [3:0] emit9;
+ reg [31:0] dotacc[0:15],pp[0:31];
+ wire rd9=state==DOT&&!exhausted&&room&&cooldown==0;
+ wire [127:0] dotbus;
+ wire [127:0] pix,wts;
+ wire [10:0] nw=cin>>2;
+ reg [1:0] bank;
+ reg [12:0] offset,bankbase;
+ wire [31:0] part9[0:63];
+ genvar b,t;
+ generate for(b=0;b<4;b=b+1)begin:bank4
+  reg pixel_we;
+  reg [12:0] pixel_addr;
+  reg [31:0] pixel_data;
+  always @(posedge clk) begin
+   pixel_we<=resetn&&!soft_reset&&wide&&s_valid&&state==ACT&&bank==b;
+   pixel_addr<=bankbase+offset;
+   pixel_data<=s_data;
+  end
+  v6_store #(.AW(13)) pixels(clk,pixel_we,pixel_addr,pixel_data,
+    rd9,rdpos,pix[32*b+:32]);
+  v6_store #(.AW(11)) filters(clk,wide&&s_valid&&state==WEIGHT&&idx[1:0]==b,idx[12:2],s_data,
+    rd9,wtpos,wts[32*b+:32]);
+  for(t=0;t<16;t=t+1)begin:dot
+   wire signed [7:0] av=pix[32*b+8*(t/4)+:8];
+   wire signed [7:0] wt=wts[32*b+8*(t%4)+:8];
+   wire signed [15:0] mul=av*wt;
+   (* use_dsp="yes" *) reg signed [31:0] partial;
+   always @(posedge clk)if(rv)partial<=(first9?32'sd0:partial)+{{16{mul[15]}},mul};
+   assign part9[16*b+t]=partial;
+  end
+ end endgenerate
+ generate for(t=0;t<4;t=t+1)begin:emit4
+  assign dotbus[t*32+:32]=dotacc[t];
+ end endgenerate
+ // Input coordinate counters precede the window coordinates by one
+ // synchronous read. Both hold during backpressure, including padding.
+ always @(posedge clk) begin
+  if(!resetn||soft_reset||state!=WIN)begin fx<=0;fy<=0;virtual_pad<=0;end
+  else if(scan && fused)begin
+   virtual_pad<=fpad;
+   if(fx==iw-1) begin fx<=0;fy<=fy+1;end else fx<=fx+1;
+  end
+  if(!resetn||soft_reset||state==DOT)faddr<=0;
+  else if(scan && fused && !fpad)faddr<=faddr+1;
+ end
+ integer z9;
+ always @(posedge clk)begin
+  if(state==DECODE)begin bank<=0;bankbase<=0;offset<=0;end
+  else if(wide&&state==ACT&&s_valid)begin
+   if(offset==area-1)begin
+    offset<=0;bank<=bank+1;
+    if(bank==3)bankbase<=bankbase+area;
+   end else offset<=offset+1;
+  end
+  if(!resetn||soft_reset||!flow)begin
+   qp<=0;qr<=0;used<=0;sent<=0;exhausted<=0;
+   ra9<=0;col<=0;line<=0;sampled<=0;active9<=0;stv<=0;
+   rdpos<=0;basepos<=0;wtpos<=0;wtbase<=0;ci9<=0;grp<=0;
+   rv<=0;first9<=0;end9<=0;v1<=0;v2<=0;emit9<=0;cooldown<=0;
+   pixel_count<=oh*ow; expected<=addop?head[13][15:0]:pixel_count*(cout>>2);
+  end else begin
+   if(push)begin outq[qp]<=rq_packed;qp<=qp+1;end
+   if(pop)begin qr<=qr+1;sent<=sent+1;end
+   if(push&&!pop)used<=used+1;else if(pop&&!push)used<=used-1;
+   sampled<=scan;
+   if(scan)begin ra9<=ra9+1;if(fused?(fx==iw-1&&fy==ih-1):(ra9==act_need-1))exhausted<=1;end
+   active9<=sampled&&in_window;stv<={stv[4:0],active9};
+   if(sampled)begin
+    if(col==iw-1)begin col<=0;line<=line+1;end else col<=col+1;
+   end
+   if(cooldown!=0)cooldown<=cooldown-1;
+   if(rd9)begin
+    if(ci9==nw-1)begin
+     ci9<=0;
+     if(nw<4)cooldown<=4-nw;
+     if(basepos==area-1)begin
+      rdpos<=0;basepos<=0;wtbase<=wtbase+nw;wtpos<=wtbase+nw;
+      if(grp==(cout>>2)-1)exhausted<=1;else grp<=grp+1;
+     end else begin
+      rdpos<=basepos+1;basepos<=basepos+1;wtpos<=wtbase;
+     end
+    end else begin ci9<=ci9+1;wtpos<=wtpos+1;rdpos<=rdpos+area;end
+   end
+   rv<=rd9; first9<=ci9==0;end9<=rd9&&ci9==nw-1;g0<=grp;
+   v1<=end9;g1<=g0;v2<=v1;g2<=g1;
+   if(v1)for(z9=0;z9<32;z9=z9+1)pp[z9]<=part9[z9]+part9[z9+32];
+   if(v2)begin
+    for(z9=0;z9<16;z9=z9+1)dotacc[z9]<=pp[z9]+pp[z9+16];
+    emit9<=4'b1111;go9<=g2;
+   end else begin
+    emit9<=emit9>>1;
+    for(z9=0;z9<12;z9=z9+1)dotacc[z9]<=dotacc[z9+4];
+   end
+  end
+ end
+ wire [4:0] qbase=state==DOT?{go9,2'b00}:oc_base[4:0];
+ wire [127:0] stream_acc=state==DOT?dotbus:winacc;
+
+ generate for(t=0;t<4;t=t+1)begin:pack4
+  assign rq_packed[t*8+:8]=(relu6&&rq_value[t]<0)?8'd0:rq_value[t][7:0];
+ end endgenerate
+
+
+ wire rq_go=vissue||(state==DOT&&emit9[0])||(state==WIN&&stv[5])||(state==REQ||state==VREQ||state==VREQB||state==VFINAL);
+ wire vector_mode=(opcode==1||opcode==2);
+ genvar lane;
+ generate for(lane=0;lane<4;lane=lane+1)begin:rq
+  wire[31:0]vword=(state==VREQ)?vec_word_a:act_read;
+  wire signed[31:0]value=vp?vacc[lane*32+:32]:vector_mode?((state==VREQ||state==VREQB)?
+   $signed({{24{vword[lane*8+7]}},vword[lane*8+:8]}):accum[lane]):(flow?stream_acc[lane*32+:32]:accum[lane])+bias_mem[qbase+lane];
+  wire[4:0]coeff=vp?{3'b0,vcoeff}:vector_mode?((state==VREQB)?1:(state==VFINAL)?2:0):qbase+lane;
+  requantize u_rq(.clk(clk),.resetn(resetn&&!soft_reset),.in_valid(rq_go),.acc(value),
+   .multiplier(mult_mem[coeff]),.shift(shift_mem[coeff]),.clip8(!fc&&(!addop||(vp&&vcoeff==2)||state==VFINAL)),
+   .out_valid(rq_valid[lane]),.result(rq_value[lane]));
+ end endgenerate
+ wire last_pixel=(x==ow-1&&y==oh-1&&group_id==(cout>>2)-1);
+ assign m_valid=flow ? (!mid_store && used!=0) : (state==OUT||state==GOUT||state==ARGOUT||state==EOUT||state==ERROR);
+ assign m_data=flow ? outq[qr] : (state==ERROR)?(32'he00d0000|error_code):(state==ARGOUT)?{27'b0,best_class}:
+   (state==GOUT)?gap_result:(state==EOUT)?act_read:fc?qword[emit_lane]:packed_out;
+ assign m_last=flow ? (!mid_store && last_group && sent==expected-1) : (state==ERROR||state==ARGOUT)||(state==GOUT&&gindex==act_need-1)||
+   (state==EOUT&&idx==act_need-1)||(state==OUT&&!fc&&(vector_mode?vec_index==head[13]-1:last_pixel));
+ assign m_keep=15;assign s_ready=(state==HDR||state==ACT||state==WEIGHT||state==BIAS||state==MULT||state==SHIFT||state==FLOAD);
+ assign status={26'b0,state}|((state!=IDLE)?32'h100:0)|(done?32'h200:0)|((error_code!=0)?32'h400:0);
+ assign argmax={27'b0,best_class};
+ wire signed[31:0]ga0={{24{act_read[7]}},act_read[7:0]},ga1={{24{act_read[15]}},act_read[15:8]},ga2={{24{act_read[23]}},act_read[23:16]},ga3={{24{act_read[31]}},act_read[31:24]};
+ // One synchronous read port per store. Keep the previous word when read is disabled.
+ // Stage the next 3x3 tap during MAC, including the transition to a new plane.
+ wire tap=(state==MAC)&&(dw4||(opcode==0&&kernel==3))&&
+          (kx!=2||ky!=2||(!dw4&&ic!=cin-1));
+ reg[17:0] tapbase;
+ wire [17:0] tapaddr=tapbase+((kx!=2)?18'd1:(ky!=2)?iw-2:plane-(iw<<1)-2);
+ always @(posedge clk) if(state==READ)tapbase<=byte_address;else if(tap)tapbase<=tapaddr;
+ wire prefetch=(stream_mac&&!wide&&ic!=cin-1)||tap;
+ wire load_act=vread||scan||state==READ||state==VREAD||state==VWAIT||state==GREAD||state==EREAD||prefetch;
+ wire [14:0] ar= vp?vaddr:scan?(fused?faddr:ra9): tap?(dw4?tapaddr[14:0]:tapaddr[16:2]):prefetch ? next_act_address : act_address;
+ wire [12:0] wr= prefetch ? next_weight_address[12:0] : waddr[12:0];
+ wire pw_write=mid_store&&pop;
+ v6_store #(.AW(15)) inputs_ram(clk,pw_write||(s_valid&&s_ready&&state==ACT&&!wide),
+   mid_store?sent[14:0]:idx[14:0],mid_store?outq[qr]:s_data,load_act,ar,act_read);
+ v6_store #(.AW(13)) kernel_ram(clk,s_valid&&s_ready&&state==WEIGHT&&!wide,idx[12:0],s_data,state==READ||prefetch,wr,weight_read);
+
+ reg [17:0] plane_check;
+ reg [28:0] chw_check;
+ (* use_dsp="no" *) reg [21:0] out_check;
+ always @(posedge clk)if(state==HDR&&hi>9)out_check<=head[5][5:2]*plane_check;
+ always @(posedge clk) if(state==HDR&&hi>9)chw_check<=head[4][10:0]*plane_check;
+ always @(posedge clk)if(state==HDR&&hi>=9)plane_check<=head[6][8:0]*head[7][8:0];
+
+ // A normal packet fills one resident tile. Retain it across the command
+ // reset only. Changing shape, opcode or tag requires a full reload.
+ reg resident;
+ reg [3:0] saved_op;
+ reg [15:0] saved_count;
+ reg [10:0] saved_ci;
+ reg [8:0] saved_h,saved_w;
+ reg [31:0] saved_tag;
+ reg shape_match;
+ always @(posedge clk)begin
+  if(!resetn)resident<=0;
+  else if(!soft_reset)begin
+   if(state==HDR&&hi==14)shape_match<=saved_op==head[1]&&saved_count==head[2]&&
+     saved_ci==head[4]&&saved_h==head[6]&&saved_w==head[7];
+   if(state==DECODE&&!head[14][0])resident<=0;
+   if(state==ERROR || (state==FLOAD && s_valid && s_keep!=15))resident<=0;
+   if(state==ACT&&s_valid&&s_keep==15&&!s_last&&idx==act_need-1&&(wide||stem9))begin
+    resident<=1;saved_op<=opcode;saved_count<=act_need;saved_ci<=cin;
+    saved_h<=ih;saved_w<=iw;saved_tag<=head[15];
+   end
+  end
+ end
+ integer j;
+ always @(posedge clk)begin
+  if(!resetn||soft_reset)begin
+   state<=IDLE;fg<=0;fi<=0;fgroups<=1;hi<=0;idx<=0;opcode<=0;act_need<=0;weight_need<=0;cin<=1;cout<=4;ic<=0;group_id<=0;
+   iw<=1;ih<=1;ow<=1;oh<=1;x<=0;y<=0;kernel<=1;stride<=1;kx<=0;ky<=0;dwlane<=0;relu6<=0;
+   channel_base<=0;byte_sel<=0;plane<=1;area<=1;gpos<=0;gindex<=0;vec_index<=0;
+   packed_out<=0;emit_lane<=0;gap_acc<=0;gap_result<=0;best_score<=32'sh80000000;best_class<=0;done<=0;
+   error_code<=0;job_count<=0;core_cycles<=0;run_cycles<=0;load_cycles<=0;tx_cycles<=0;stall_cycles<=0;rx_words<=0;tx_words<=0;
+   for(j=0;j<4;j=j+1)begin accum[j]<=0;qword[j]<=0;vec_a[j]<=0;vec_b[j]<=0;end
+  end else begin
+   if((state>=HDR&&state<=SHIFT)||state==FLOAD)load_cycles<=load_cycles+1;
+   if((state>=INIT&&state<=EOUT)||flow||state==FSET)run_cycles<=run_cycles+1;
+   if((flow||state==FSET||(state>=INIT&&state<=EOUT))&&state!=OUT&&state!=GOUT&&state!=ARGOUT&&state!=EOUT)core_cycles<=core_cycles+1;
+   if(s_valid&&s_ready)rx_words<=rx_words+1;
+   if(m_valid)tx_cycles<=tx_cycles+1;
+   if(m_valid&&!m_ready)stall_cycles<=stall_cycles+1;
+   if(m_valid&&m_ready)tx_words<=tx_words+1;
+   if(s_valid&&s_ready&&s_keep!=15)begin state<=ERROR;error_code<=1;end
+   else case(state)
+    IDLE:if(arm)begin state<=HDR;hi<=0;done<=0;error_code<=0;end
+    HDR:if(s_valid)begin
+     head[hi]<=s_data;
+     if(s_last)begin state<=ERROR;error_code<=2;end
+     else if(hi==15)state<=DECODE;else hi<=hi+1;
+    end
+    DECODE:begin
+     opcode<=head[1][3:0];act_need<=head[2][15:0];weight_need<=head[3][15:0];cin<=head[4][10:0];cout<=head[5][5:0];
+     ih<=head[6][8:0];iw<=head[7][8:0];oh<=head[8][8:0];ow<=head[9][8:0];kernel<=head[10][1:0];stride<=head[11][1:0];relu6<=head[12][0];
+     plane<=head[6]*head[7];area<=(head[6]*head[7])>>2;idx<=0;state<=head[14][0]?WEIGHT:ACT;
+     fg<=0;fi<=0;fgroups<=head[5][5:2];
+     if(head[1]==12 && (head[13]>15 || head[14]>1 || head[6]>509 || head[7]>508 ||
+         header_h<3 || (head[13][0] && !header_h[0]) || out_check>32768 ||
+         head[3]>8192 || head[2]>32768 || head[4]>1280 || head[4]==0 ||
+         head[4][1:0]!=0 || head[2]*4!=chw_check || head[12]>1))begin
+      state<=ERROR;error_code<=17;
+     end else if(head[1]==2 && (head[13]==0 || head[13]>16384 || head[2]!=2*head[13] ||
+           head[3]!=0 || head[5]!=4 || head[12]!=0))begin state<=ERROR;error_code<=18;
+     end else if(head[14][0]&&(!resident||!shape_match||head[15]!=saved_tag||head[15]==0||
+         (head[1]!=10&&head[1]!=11&&head[1]!=12)))begin state<=ERROR;error_code<=16;
+     end else if((head[1]==8||head[1]==10||head[1]==12) && (head[10]!=1 || head[11]!=1 || head[7][1:0]!=0 ||
+        head[6]!=head[8] || head[7]!=head[9] || head[7]==0 || head[6]==0 ||
+        (head[1]==10&&head[4][1:0]!=0) || head[2]*4!=chw_check))begin state<=ERROR;error_code<=14;
+     end else if((head[1]==9||head[1]==11)&&(head[5]!=4||head[10]!=3||
+        (head[11]!=1&&head[11]!=2)||head[8]==0||head[9]==0||
+        head[6]!=((head[11]==2)?2*head[8]+1:head[8]+2)||head[7]!=((head[11]==2)?2*head[9]+1:head[9]+2)||
+        head[2]!=plane_check||(head[1]==11&&(head[4]!=3||head[3]!=27))))begin
+        state<=ERROR;error_code<=15;
+     end else if(head[1]==9 && (head[4]!=1 || head[5]!=4 || head[10]!=3 ||
+        head[3]!=9 || head[2]!=plane_check || (head[11]!=1 && head[11]!=2)))begin
+        state<=ERROR;error_code<=15;
+     end else if((head[1]==0||head[1]==8||head[1]==10||head[1]==12) && head[10]==1 &&
+        (head[5]<4 || head[5]>32 || head[5][1:0]!=0 || head[3]!=head[4]*(head[5]>>2)))begin
+        state<=ERROR;error_code<=13;
+     end else if(head[0]!=32'h50414331||head[2]==0||head[2]>32768||head[3]>8192||head[4]==0||head[4]>1280||
+      (head[1]!=0&&head[1]!=1&&head[1]!=2&&head[1]!=4&&head[1]!=5&&head[1]!=6&&head[1]!=7&&head[1]!=8&&head[1]!=9&&head[1]!=10&&head[1]!=11&&head[1]!=12))begin state<=ERROR;error_code<=3;end
+    end
+    ACT:if(s_valid)begin
+     if(idx==act_need-1)begin idx<=0;
+      if(opcode==4||opcode==6)begin
+       if(!s_last)begin state<=ERROR;error_code<=4;end else state<=opcode==4?GREAD:EREAD;
+      end else if(s_last)begin state<=ERROR;error_code<=5;end
+      else state<=(opcode==1||opcode==2)?BIAS:WEIGHT;
+     end else if(s_last)begin state<=ERROR;error_code<=6;end else idx<=idx+1;
+    end
+    WEIGHT:if(s_valid)begin
+     if(s_last)begin state<=ERROR;error_code<=7;end
+     else if(idx==weight_need-1)begin idx<=0;state<=BIAS;end else idx<=idx+1;
+    end
+    BIAS:if(s_valid)begin bias_mem[idx[4:0]]<=s_data;
+     if(s_last)begin state<=ERROR;error_code<=8;end else if(idx==cout-1)begin idx<=0;state<=MULT;end else idx<=idx+1;
+    end
+    MULT:if(s_valid)begin mult_mem[idx[4:0]]<=s_data;
+     if(s_last||s_data==0||s_data[31])begin state<=ERROR;error_code<=9;end else if(idx==cout-1)begin idx<=0;state<=SHIFT;end else idx<=idx+1;
+    end
+    SHIFT:if(s_valid)begin shift_mem[idx[4:0]]<=s_data[5:0];
+     if(s_data<1||s_data>62)begin state<=ERROR;error_code<=10;end
+     else if(idx==cout-1 && fused)begin
+      if(s_last)begin state<=ERROR;error_code<=11;end
+      else begin idx<=0;fg<=0;fi<=0;state<=FLOAD;end
+     end else if(idx==cout-1)begin if(!s_last)begin state<=ERROR;error_code<=11;end else begin idx<=0;state<=wide?DOT:(dw4||stem9)?WIN:addop?VPIPE:vector_mode?VREAD:INIT;end end
+     else if(s_last)begin state<=ERROR;error_code<=12;end else idx<=idx+1;
+    end
+    FLOAD:if(s_valid)begin
+     dw_params[{fg,fi}]<=s_data;
+     if(s_last!=(last_group&&fi==20))begin state<=ERROR;error_code<=19;end
+     else if((fi>=13&&fi<=16&&(s_data==0||s_data[31])) ||
+             (fi>=17&&(s_data==0||s_data>62)))begin state<=ERROR;error_code<=20;end
+     else if(fi==20)begin
+      fi<=0;fg<=fg+1;
+      if(last_group)begin fg<=0;state<=DOT;end
+     end else fi<=fi+1;
+    end
+    FSET:begin
+     // Load one group without touching the resident pointwise input.
+     // The 9 kernel words are loaded by the window process above.
+     if(fi>=9 && fi<=12)bias_mem[fi-9]<=param_word;
+     if(fi>=13 && fi<=16)mult_mem[fi-13]<=param_word;
+     if(fi>=17)shift_mem[fi-17]<=param_word[5:0];
+     if(fi==20)begin fi<=0;state<=WIN;end else fi<=fi+1;
+    end
+    DOT,WIN,VPIPE:if(pop&&sent==expected-1)begin
+     if(mid_store)begin
+      ih<=padded_h[8:0];iw<=iw+(head[13][0]?1:2);
+      oh<=head[13][0]?((padded_h-1)>>1):padded_h-2;
+      ow<=head[13][0]?(ow>>1):ow;
+      stride<=head[13][0]?2:1;relu6<=head[13][3];
+      cout<=4;fg<=0;fi<=0;state<=FSET;
+     end else if(fused&&!last_group)begin fg<=fg+1;fi<=0;state<=FSET;end
+     else begin state<=IDLE;done<=1;job_count<=job_count+1;end
+    end
+    INIT:begin for(j=0;j<12;j=j+1)extra[j]<=0;for(j=0;j<4;j=j+1)accum[j]<=0;ic<=0;kx<=0;ky<=0;channel_base<=0;dwlane<=0;state<=READ;end
+    READ:begin byte_sel<=byte_address[1:0];state<=MAC;end
+    MAC:begin
+     if(tap)byte_sel<=tapaddr[1:0];
+     if(pw4)for(j=0;j<12;j=j+1)extra[j]<=extra[j]+$signed(more[j*26+:26]);
+     for(j=0;j<4;j=j+1)begin
+      if(dw4)accum[j]<=accum[j]+$signed(act_read[8*j+:8])*$signed(weight_read[8*j+:8]);
+      else if(!dw||dwlane==j)accum[j]<=accum[j]+$signed(products[j*26+:26]);
+     end
+     if(dw&&dwlane!=3)begin dwlane<=dwlane+1;channel_base<=channel_base+plane;state<=READ;end
+     else begin
+      dwlane<=0;if(dw)channel_base<=0;
+      if(fc||kernel==1)begin
+       if(ic==cin-1)state<=REQ;else begin
+        ic<=ic+1;channel_base<=channel_base+plane;
+        if(fc||(!dw&&kernel==1))begin byte_sel<=next_byte_address[1:0];state<=MAC;end
+        else state<=READ;
+       end
+      end else if(kx==2)begin kx<=0;
+       if(ky==2)begin ky<=0;if(dw||ic==cin-1)state<=REQ;else begin ic<=ic+1;channel_base<=channel_base+plane;state<=tap?MAC:READ;end end
+       else begin ky<=ky+1;state<=tap?MAC:READ;end
+      end else begin kx<=kx+1;state<=tap?MAC:READ;end
+     end
+    end
+    REQ:state<=RWAIT;
+    RWAIT:if(rq_valid[0])begin
+     for(j=0;j<4;j=j+1)begin qword[j]<=rq_value[j];packed_out[j*8+:8]<=(relu6&&rq_value[j]<0)?8'd0:rq_value[j][7:0];end
+     emit_lane<=0;state<=OUT;
+    end
+    OUT:if(m_ready)begin
+     if(fc)begin
+      if($signed(qword[emit_lane])>best_score)begin best_score<=qword[emit_lane];best_class<=oc_base+emit_lane;end
+      if(oc_base+emit_lane==18)state<=ARGOUT;
+      else if(emit_lane==3)begin group_id<=group_id+1;state<=INIT;end else emit_lane<=emit_lane+1;
+     end else if(vector_mode)begin
+      if(vec_index==head[13]-1)begin state<=IDLE;done<=1;job_count<=job_count+1;end
+      else begin vec_index<=vec_index+1;state<=VREAD;end
+     end
+     else if(last_pixel)begin state<=IDLE;done<=1;job_count<=job_count+1;end
+     else state<=NEXT;
+    end
+    NEXT:if(pw4&&x[1:0]!=3)begin
+     // Shift only after an accepted output. Reuse the exact four requantizers.
+     for(j=0;j<4;j=j+1)accum[j]<=extra[j];
+     for(j=0;j<8;j=j+1)extra[j]<=extra[j+4];
+     x<=x+1;state<=REQ;
+    end else begin if(x==ow-1)begin x<=0;if(y==oh-1)begin y<=0;group_id<=group_id+1;end else y<=y+1;end else x<=x+1;state<=INIT;end
+    // 两个输入分别以Q14系数重标定，INT32相加，再同样的半远离零舍入。
+    VREAD:state<=VWAIT;
+    VWAIT:begin vec_word_a<=act_read;state<=VREQ;end
+    VREQ:state<=VWAITQ;
+    VWAITQ:if(rq_valid[0])begin
+     if(addop)begin for(j=0;j<4;j=j+1)vec_a[j]<=rq_value[j];state<=VREQB;end
+     else begin for(j=0;j<4;j=j+1)packed_out[j*8+:8]<=rq_value[j][7:0];state<=OUT;end
+    end
+    VREQB:state<=VWAITB;
+    VWAITB:if(rq_valid[0])begin for(j=0;j<4;j=j+1)vec_b[j]<=rq_value[j];state<=VSUM;end
+    VSUM:begin for(j=0;j<4;j=j+1)accum[j]<=vec_a[j]+vec_b[j];state<=VFINAL;end
+    VFINAL:state<=RWAIT;
+    GREAD:state<=GADD;
+    GADD:begin
+     gap_acc<=gap_acc+ga0+ga1+ga2+ga3;
+     if(gpos==area-1)begin gap_result<=gap_acc+ga0+ga1+ga2+ga3;state<=GOUT;end
+     else begin gindex<=gindex+1;gpos<=gpos+1;state<=GREAD;end
+    end
+    GOUT:if(m_ready)begin
+     if(gindex==act_need-1)begin state<=IDLE;done<=1;job_count<=job_count+1;end
+     else begin gindex<=gindex+1;gpos<=0;gap_acc<=0;state<=GREAD;end
+    end
+    ARGOUT:if(m_ready)begin state<=IDLE;done<=1;job_count<=job_count+1;end
+    EREAD:state<=EOUT;
+    EOUT:if(m_ready)begin if(idx==act_need-1)begin state<=IDLE;done<=1;end else begin idx<=idx+1;state<=EREAD;end end
+    ERROR:if(m_ready)begin state<=IDLE;done<=1;end
+    default:state<=IDLE;
+   endcase
+  end
+ end
+endmodule
+
+module v6_store #(parameter AW=15)(
+ input wire clk,we,input wire [AW-1:0] wa,input wire [31:0] din,
+ input wire re,input wire [AW-1:0] ra,output wire [31:0] dout);
+ xpm_memory_sdpram #(
+  .ADDR_WIDTH_A(AW),.ADDR_WIDTH_B(AW),.BYTE_WRITE_WIDTH_A(32),
+  .CLOCKING_MODE("common_clock"),.MEMORY_SIZE(32*(1<<AW)),
+  .MEMORY_PRIMITIVE("block"),.READ_DATA_WIDTH_B(32),.WRITE_DATA_WIDTH_A(32),
+  .READ_LATENCY_B(1),.WRITE_MODE_B("no_change"),.USE_MEM_INIT(0)
+ ) store(.clka(clk),.clkb(clk),.ena(we),.wea(we),.addra(wa),.dina(din),
+  .enb(re),.addrb(ra),.doutb(dout),.rstb(1'b0),.regceb(1'b1),.sleep(1'b0),
+  .injectdbiterra(1'b0),.injectsbiterra(1'b0),.dbiterrb(),.sbiterrb());
+endmodule
+
+
