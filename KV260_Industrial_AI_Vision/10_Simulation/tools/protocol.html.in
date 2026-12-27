@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; object-src 'none'">
+<title>V21 · 逐拍观察跨层流水线</title>
+<style>
+:root{color-scheme:light;--ink:#14263a;--sub:#4d6575;--line:#d6e2e5;--paper:#f3f7f6;--pw:#007668;--dw:#b04423;--navy:#263c56}
+*{box-sizing:border-box}
+body{margin:0;background:var(--paper);color:var(--ink);font:15px/1.6 system-ui,"Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+main{width:min(1190px,94vw);margin:auto;padding:26px 0 38px}
+h1,h2,h3,p,figure{margin:0}h1{font-size:clamp(26px,3.1vw,42px);line-height:1.25;letter-spacing:-.02em}
+h2{font-size:18px}h3{font-size:16px}a{color:var(--pw);text-underline-offset:4px}
+button,select,input{font:inherit;color:inherit;cursor:pointer}button,select{background:white;border:1px solid #b9cdd1;padding:6px 10px;border-radius:8px}
+button:hover,select:hover{border-color:var(--pw);color:var(--pw)}
+button:disabled{opacity:.46;cursor:default}button:focus-visible,select:focus-visible,input:focus-visible,a:focus-visible{outline:3px solid #0e78aa;outline-offset:3px}
+header,.row,.toolbar,.range,footer{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+header{align-items:flex-end;margin-bottom:19px}.kicker{font-size:12px;color:var(--pw);font-weight:750;letter-spacing:.12em;margin-bottom:5px}
+header p{margin-top:7px;color:var(--sub)}label{display:grid;gap:4px;font-size:13px;color:var(--sub)}select{font-size:15px;color:var(--ink);font-weight:700;min-width:160px}
+.panel,figure,aside,.footnote{background:white;border:1px solid var(--line);border-radius:14px;padding:17px}
+.toolbar{margin-bottom:12px}.toolbar nav{display:flex;gap:7px;flex-wrap:wrap}
+nav button{font-size:13px;padding:7px 10px}nav button[aria-pressed=true]{color:#fff;background:var(--navy);border-color:var(--navy)}
+.grid{display:grid;grid-template-columns:minmax(0,1fr) 325px;gap:14px;align-items:stretch}
+figure,aside{min-width:0}aside{display:flex;flex-direction:column;gap:15px}
+.minor,footer,.footnote,.row small{font-size:13px;color:var(--sub)}.minor{margin-top:4px}
+.scope{position:relative;margin-top:17px;display:grid;grid-template-columns:74px minmax(0,1fr)}
+.scale{position:relative;height:375px;line-height:1.1;font-size:12px}
+.scale span,.scale strong{position:absolute;right:10px;white-space:nowrap}
+.scale strong{right:auto;left:0;font-size:14px}
+#graph{position:relative;height:375px;cursor:crosshair;touch-action:pan-y;user-select:none}
+svg{display:block;width:100%;height:100%;overflow:visible}
+#cursor{position:absolute;top:0;height:351px;pointer-events:none;border-left:2px solid #172f4e;width:1px}
+#cursor i{position:absolute;left:-6px;background:white;border:2.3px solid var(--ink);width:10px;height:10px;transform:translateY(-50%);border-radius:50%}
+#cursor i:first-child{border-color:var(--pw)}#cursor i:last-child{border-color:var(--dw)}
+.ticks{display:flex;justify-content:space-between;position:absolute;bottom:0;width:100%;font-size:12px;color:var(--sub)}
+.range{margin:14px 0 8px;flex-wrap:nowrap;gap:8px}.range input{flex:1;min-width:0;accent-color:var(--pw);height:27px}
+.range button{font-size:14px;padding:6px 10px}
+#n{font:700 28px/1.25 ui-monospace,Consolas,monospace}
+#event{padding:12px 14px;background:#eaf2f5;border-radius:9px}#event p{margin-top:4px;font-size:14px}
+.pw{color:var(--pw)}.dw{color:var(--dw)}
+.state{border-top:1px solid var(--line);padding-top:10px}.state .row span,#exit{font-size:13px;font-weight:650}
+.state b{font-size:18px}.bar{height:10px;border-radius:4px;background:#edf1f4;position:relative;margin:8px 0}
+.bar b{position:absolute;top:0;bottom:0;left:0;border-radius:4px;background:currentColor}
+.bar i{position:absolute;top:-3px;bottom:-3px;border-left:2px solid #182c41}
+#exit{color:var(--navy);background:var(--paper);padding:10px 12px;border-radius:8px}
+.footnote{display:grid;grid-template-columns:1fr 1fr;gap:22px;margin-top:14px}
+.footnote h3{color:var(--ink);margin-bottom:5px}
+footer{justify-content:flex-start;gap:9px 19px;margin-top:16px}
+#hits{font-weight:650;color:var(--ink)}
+@media(max-width:940px){.grid{grid-template-columns:minmax(0,1fr)}aside{display:grid;grid-template-columns:1fr 1fr;align-items:start}aside>.row,aside>#event,aside>#exit{grid-column:1/-1}.footnote{gap:14px}}
+@media(max-width:570px){main{padding:14px 0}header{gap:10px}label{display:flex;align-items:center;gap:9px}.toolbar{gap:8px}.toolbar nav{display:grid;grid-template-columns:1fr 1fr;width:100%}nav button{padding:6px 2px;font-size:12px}select{min-width:136px}.panel,figure,aside,.footnote{padding:11px}.scope{grid-template-columns:57px minmax(0,1fr)}.scale span{right:6px}.scale strong{font-size:12px}.scale{font-size:11px}.footnote,aside{grid-template-columns:1fr}h2{font-size:16px}.range button{padding:6px;font-size:13px}.range{gap:4px}}
+@media print{body{background:white}main{width:100%}.toolbar nav,.range,footer{display:none}.grid{grid-template-columns:minmax(0,1fr) 290px}aside{display:flex}.footnote{break-inside:avoid}}
+</style>
+</head>
+<body>
+<main>
+<header>
+<div><div class="kicker">KV260　/　V21　/　XSIM 波形</div>
+<h1>出口停了，为什么队列还在变长？</h1>
+<p>沿着第 36 号包的 256 个时钟周期，看出口反压怎样传回逐点卷积。</p></div>
+<label>仿真版本<select id="tag" aria-label="选择仿真版本"></select></label>
+</header>
+<div class="panel toolbar"><h2>跳到关键时刻</h2><nav id="marks" aria-label="关键时刻"></nav></div>
+<div class="grid">
+<figure>
+<div class="row"><h2>队列深度与握手信号</h2><small>横轴为采样拍号 · 虚线为限流阈值</small></div>
+<p id="hits" class="minor"></p>
+<div class="scope">
+<div class="scale">
+<strong class="pw" style="top:0">PW</strong><span style="top:0">64</span><span class="pw" style="top:54px">28</span><span style="top:97px">0</span>
+<strong class="dw" style="top:131px">DW</strong><span style="top:131px">64</span><span class="dw" style="top:173px">36</span><span style="top:228px">0</span>
+<span style="top:252px">rd9</span><span style="top:278px">d_step</span><span style="top:304px">valid</span><span style="top:330px">ready</span>
+</div>
+<div id="graph" aria-label="选择时钟周期，也可以通过下方滑块和方向键逐拍查看">
+<svg id="wave" viewBox="0 0 1024 375" preserveAspectRatio="none" aria-hidden="true"></svg>
+<div id="cursor"><i></i><i></i></div>
+<div class="ticks"><span>0</span><span>64</span><span>128</span><span>192</span><span>255</span></div>
+</div>
+</div>
+<div class="range"><button id="prev" type="button">← 前一拍</button><input type="range" id="clock" min="0" max="255" value="0" aria-label="当前采样拍号"><button id="next" type="button">后一拍 →</button></div>
+<figcaption class="minor">点击波形或拖动滑块。滑块获得焦点后可按 ← →。下方四行有色段表示信号为 1，浅底表示 0。rd9 是点积发射，d_step 是深度卷积窗口推进。</figcaption>
+</figure>
+<aside aria-label="选中拍的状态">
+<div class="row"><div><div id="n"></div><div id="cycle" class="minor"></div></div><a id="raw">逐拍 CSV</a></div>
+<div id="event" aria-live="polite"><h3 id="summary"></h3><p id="detail"></p></div>
+<div class="state">
+<div class="row"><h3 class="pw">PW · 逐点卷积</h3><span id="rd"></span></div>
+<div class="bar pw"><b id="pwbar"></b><i style="left:43.75%"></i></div>
+<b id="pweq"></b><p id="pwnote" class="minor"></p>
+</div>
+<div class="state">
+<div class="row"><h3 class="dw">DW · 深度卷积</h3><span id="step"></span></div>
+<div class="bar dw"><b id="dwbar"></b><i style="left:56.25%"></i></div>
+<b id="dweq"></b><p id="dwnote" class="minor"></p>
+</div>
+<div id="exit"></div>
+</aside>
+</div>
+<section class="footnote">
+<div><h3>一拍的账怎么算</h3>用上升沿前的深度，加本拍入队次数，减本拍出队次数，得到下一拍深度。每级容量 64 项。PW 到 28 项暂停新的点积，DW 到 36 项暂停窗口推进。已经发射的结果仍可陆续入队。最后一拍的下一状态按同一公式计算。</div>
+<div><h3>这段记录能说明什么</h3>测试台直接驱动计算核，随机插入空拍和出口停顿。每个版本从 DW 首次到达 36 项时开始截取。不同快照的起始时刻不同，不能用这一小段比较整帧耗时。查看 <a href="PRESSURE.md">反压测试</a> 和 <a href="RTL_COMPARE.html">整帧逐节点对比</a>。</div>
+</section>
+<footer><span>证据</span><a id="log">仿真日志</a><a id="srcPW">PW 限流</a><a id="srcDW">DW 推进与出队</a><a id="issue">点积发射</a><a href="../tb/tb_stream.sv">测试台模板</a><a href="../tools/make_protocol.py">复核程序</a></footer>
+<noscript>请启用浏览器的本地 JavaScript，或直接查看 PRESSURE.md 和对应的逐拍 CSV。</noscript>
+</main>
+<script>
+'use strict';
+const traces=@@TRACES@@;
+const q=id=>document.getElementById(id), s=(id,value)=>{q(id).textContent=value};
+const labels=['DW 限流','PW 限流后仍入队','出口恢复握手','DW 恢复推进','出口同拍进出'];
+let a,pos=0;
+function draw(){
+ const scale=(i,v)=>i+104-v*1.625;
+ let svg='';
+ for(const [c,base,f,w] of [['#007668',2,0,28],['#b04423',133,4,36]]){
+   const y=scale(base,w);
+   svg+='<rect x="0" width="1024" y="'+base+'" height="104" fill="#f6f9fb"/>';
+   let line='M0 '+scale(base,a.rows[0][f]);
+   a.rows.forEach((r,i)=>{line+='V'+scale(base,r[f])+'H'+((i+1)*4)});
+   svg+='<path d="'+line+'V'+(base+104)+'H0Z" fill="'+c+'" opacity=".11"/>';
+   svg+='<path d="M0 '+y+'H1024" stroke="'+c+'" stroke-dasharray="5 5" vector-effect="non-scaling-stroke"/>';
+   svg+='<path d="'+line+'" fill="none" stroke="'+c+'" stroke-width="1.7" vector-effect="non-scaling-stroke"/>';
+ }
+ for(const [f,j,c] of [[3,250,'#007668'],[7,276,'#b04423'],[8,302,'#405f83'],[9,328,'#405f83']]){
+   svg+='<rect width="1024" height="17" y="'+j+'" fill="#e9eef2"/>';
+   let d='';a.rows.forEach((r,i)=>{if(r[f])d+='M'+(i*4)+' '+j+'h4v17h-4Z'});
+   svg+='<path fill="'+c+'" d="'+d+'" shape-rendering="crispEdges"/>';
+ }
+ for(let i=1;i<8;i++)svg+='<path d="M'+128*i+' 2V345" stroke="#abbec3" stroke-width="1" stroke-opacity=".58" vector-effect="non-scaling-stroke"/>';
+ q('wave').innerHTML=svg;
+}
+function state(prefix,depth,write,read,threshold,peak){
+ q(prefix+'bar').style.width=depth/64*100+'%';
+ s(prefix+'eq',depth+' + '+write+' − '+read+' = '+(depth+write-read)+' 项');
+ s(prefix+'note','当前深度 + 入队 − 出队　·　阈值 '+threshold+'　·　整次测试峰值 '+peak);
+}
+function show(i){
+ i=Math.max(0,Math.min(Math.floor(i),255));pos=i;q('clock').value=i;
+ const [p,pi,po,rd,d,di,dout,step,v,r]=a.rows[i];
+ const c=q('cursor');c.style.left=((i+.5)/256*100)+'%';
+ c.firstElementChild.style.top=(106-p*1.625)+'px';c.lastElementChild.style.top=(237-d*1.625)+'px';
+ q('prev').disabled=i===0;q('next').disabled=i===255;
+ s('n','#'+String(i).padStart(3,'0'));s('cycle','日志周期 '+(a.start+i).toLocaleString('zh-CN'));
+ s('rd','rd9 = '+rd);s('step','d_step = '+step);
+ state('pw',p,pi,po,28,a.peak[0]);state('dw',d,di,dout,36,a.peak[1]);
+ let title,desc;
+ if(i===a.marks[1]){
+   title='点积停发，旧结果继续到达';desc='PW 已到 28 项，rd9 变为 0。本拍仍收到较早发射的结果，队列继续增长。这就是提前限流的原因。';
+ }else if(i===a.marks[2]){
+   title='出口先恢复，上游还在等';desc='valid 与 ready 同为 1。DW 出队一次。只有当深度降到 36 项以下且满足其他条件，窗口才会继续推进。';
+ }else if(i===a.marks[3]){
+   title='窗口恢复推进';desc='DW 队列回到 36 项以下，本拍 d_step 变为 1。用左图观察上游 PW 深度随后怎样变化。';
+ }else if(di&&dout){
+   title='DW 同一拍入队和出队';desc='队列深度不变，但这一拍已有结果送到下游。只看深度曲线会漏掉这次握手。';
+ }else if(d>=36){
+   title='出口侧触发限流';desc='DW 达到 36 项，暂停推进窗口，也暂停从 PW 队列取数。'+(di?'在途结果仍在这一拍写入 DW 队列。':'继续观察 ready，直到深度降下来。');
+ }else if(p>=28){
+   title='PW 暂停新点积';desc='当前 PW 深度达到限流条件。窗口仍可取走队列里已有的数据。'+(pi?'有一个在途结果刚到。':'当深度低于 28 项，发射逻辑才可能重新打开。');
+ }else if(!v){
+   title='出口暂时没有有效结果';desc='valid 为 0，即便下游准备好也没有传输。当前深度和本拍入队决定下一拍是否有数据可取。';
+ }else if(!r){
+   title='等待下游接收';desc='valid 为 1，ready 为 0。出口保留当前结果，测试台逐拍核对其数据、字节使能和包尾。';
+ }else{
+   title='下游接收一次';desc='valid 和 ready 都为 1，出口完成一次握手。对照入队标志判断后续深度变化。';
+ }
+ s('summary',title);s('detail',desc);s('exit','valid '+v+'　×　ready '+r+'　→　'+(dout?'出队 1 项':'未出队'));
+ [...q('marks').children].forEach((b,j)=>b.setAttribute('aria-pressed',String(a.marks[j]===i)));
+ q('clock').setAttribute('aria-valuetext','第 '+i+' 拍，PW 深度 '+p+'，DW 深度 '+d);
+}
+function selectTrace(index){
+ a=traces[index];q('tag').value=index;
+ const hits=a.rows.reduce((t,r)=>t+r[6],0), blocked=a.rows.filter(r=>r[8]&&!r[9]).length;
+ s('hits','本段出口握手 '+hits+' 次，受阻 '+blocked+' 拍，空闲 '+(256-hits-blocked)+' 拍。');
+ q('raw').href=a.trace;q('log').href=a.folder+'/tb_stream.log';
+ for(const [id,k] of [['srcPW','pw'],['srcDW','dw'],['issue','issue']]) q(id).href=a.src+'#L'+a.lines[k];
+ q('marks').replaceChildren();
+ labels.forEach((name,j)=>{const b=document.createElement('button');b.type='button';b.textContent=a.marks[j]+' · '+name;b.onclick=()=>show(a.marks[j]);q('marks').append(b)});
+ draw();show(0);
+}
+traces.forEach((t,i)=>q('tag').add(new Option(t.tag,i)));
+q('tag').onchange=e=>selectTrace(+e.target.value);
+q('clock').oninput=e=>show(+e.target.value);q('prev').onclick=()=>show(pos-1);q('next').onclick=()=>show(pos+1);
+function seek(e){const box=q('graph').getBoundingClientRect();show(256*(e.clientX-box.left)/box.width)}
+q('graph').onpointerdown=e=>{if(e.button===0){q('graph').setPointerCapture(e.pointerId);seek(e)}};
+q('graph').onpointermove=e=>{if(q('graph').hasPointerCapture(e.pointerId))seek(e)};
+selectTrace(traces.length-1);
+</script>
+</body>
+</html>

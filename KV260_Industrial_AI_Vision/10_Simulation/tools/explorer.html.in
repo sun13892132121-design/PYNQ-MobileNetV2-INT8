@@ -1,0 +1,238 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; object-src 'none'">
+<title>V21 · 从一帧看计算优化</title>
+<style>
+:root{color-scheme:light;--ink:#14263a;--muted:#4d6575;--line:#d4e1e4;--paper:#f3f7f6;--a:#697f9d;--b:#007668;--warm:#b04324;--tint:#e1f4ee}
+*{box-sizing:border-box}body{margin:0;color:var(--ink);background:var(--paper);font:15px/1.6 system-ui,"Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+h1,h2,h3,p,dl,dd{margin:0}h1{font-size:clamp(26px,3.1vw,43px);line-height:1.22;letter-spacing:-.035em;margin:9px 0 12px}h2{font-size:21px;line-height:1.4}h3{font-size:17px}
+a{color:var(--b);text-underline-offset:4px;text-decoration-thickness:1px}a:hover{text-decoration-thickness:2px}
+main{max-width:1320px;margin:auto;padding:36px clamp(14px,3vw,42px) 48px}header{display:flex;align-items:flex-end;gap:28px;justify-content:space-between;margin-bottom:24px}
+small,.small{font-size:13px;color:var(--muted)}.eyebrow{font-size:13px;letter-spacing:.12em;text-transform:uppercase;font-weight:750;color:var(--b)}
+nav,.line,.tools,.legend,.selectors{display:flex;gap:14px;align-items:center;flex-wrap:wrap}nav{font-size:14px;flex-shrink:0}button,select{font:inherit;color:inherit}
+button,select,summary{cursor:pointer}button,select{border:1px solid #b2c7c9;border-radius:8px;background:#fff;padding:7px 12px;min-height:40px}
+select{padding-right:24px}button:hover,select:hover{border-color:var(--b)}:focus-visible{outline:3px solid #ef9e29;outline-offset:3px}
+.panel,.metric,.legendbox{background:#fff;border:1px solid var(--line);border-radius:16px}
+.panel,.legendbox{padding:20px 22px}.legendbox{display:flex;gap:22px;justify-content:space-between;align-items:center;flex-wrap:wrap;padding:16px 22px}
+.selectors label{display:flex;gap:9px;align-items:center;font-size:14px;font-weight:600}.swatch{display:inline-block;width:12px;height:12px;border-radius:3px;background:var(--a)}
+.swatch.b{background:var(--b)}.selector-state{font-size:13px;line-height:1.7;color:var(--muted);overflow-wrap:anywhere}.selector-state b{color:var(--ink)}
+.metrics{display:grid;grid-template-columns:repeat(3,1fr);gap:14px;margin:14px 0 20px}.metric{padding:17px 21px}.metric h3{font-size:14px;font-weight:550;color:var(--muted)}
+.number{display:flex;align-items:baseline;flex-wrap:wrap;column-gap:12px;font-size:clamp(23px,2.3vw,32px);letter-spacing:-.04em;font-weight:730;margin:3px 0}
+.gain,.loss,.even{font-size:13px;font-weight:650;letter-spacing:0;white-space:nowrap}.gain{color:var(--b)}.loss{color:var(--warm)}.even{color:var(--muted)}
+.layout{display:grid;grid-template-columns:minmax(0,1.54fr) minmax(300px,1fr);align-items:start;gap:16px}
+.line{justify-content:space-between}.legend{font-size:13px;color:var(--muted);margin-top:8px;gap:7px 16px}.legend span{display:inline-flex;align-items:center;gap:6px}
+.legend .tag{display:inline-block;padding:2px 8px;background:var(--tint);color:#056052;border-radius:5px}
+.tools{gap:12px;margin:16px 0}.tools select{font-size:14px;flex:1;padding-right:8px;min-width:120px}
+.row,.rowhead{display:grid;grid-template-columns:28px 80px minmax(60px,1fr) minmax(88px,auto);gap:9px;align-items:center;width:100%;text-align:left}
+.rowhead{font-size:12px;color:var(--muted);padding:6px 8px}.right{text-align:right}
+.rows{max-height:590px;overflow-y:auto;padding-right:4px;scrollbar-width:thin}
+.row{font-size:13px;min-height:48px;border:1px solid transparent;border-radius:7px;padding:6px 7px;border-top-color:#e8eeee;background:white}
+.row:hover{background:#f2f9f8;border:1px solid var(--line)}.row[aria-pressed=true]{background:var(--tint);border-color:#60b6a8}.row:focus-visible{outline-offset:-3px}
+.row .id{font-size:12px;color:var(--muted)}.row .op{font-weight:620;letter-spacing:-.02em;line-height:1.2}
+.track{display:grid;grid-template-rows:8px 8px;gap:4px}.bar{height:8px;border-radius:2px;background:var(--a)}.bar.b{background:var(--b)}
+.num{display:flex;flex-direction:column;align-items:flex-end;font-size:13px;font-weight:630;line-height:1.35}.num small{font-size:12px;font-weight:450}
+.details{position:sticky;top:16px}.focus{font-size:26px;font-weight:750;line-height:1.25;letter-spacing:-.03em;margin:9px 0}
+.detail-note{background:#f2f7f7;padding:13px 15px;margin:14px 0;color:#274454;border-left:3px solid var(--b);border-radius:3px 9px 9px 3px;font-size:14px}
+table{border-collapse:collapse;width:100%;margin:16px 0;font-size:14px}td,th{padding:8px 6px;text-align:right;border-bottom:1px solid #e1ebeb}
+th{background:#f3f6f7;overflow-wrap:anywhere}td:first-child,th:first-child{text-align:left;padding-left:6px;color:var(--muted)}
+footer{margin:20px 0 0;font-size:14px;color:var(--muted)}summary{font-weight:650;color:var(--ink)}details p{margin-top:10px}
+button#swap{border-color:transparent;background:#edf2f4;color:#344e65}button#reset{font-size:13px;color:var(--b);padding:6px 10px;min-height:34px}
+@media(max-width:880px){main{padding-top:22px}header{display:block}nav{margin-top:12px}.layout{grid-template-columns:1fr}.details{position:static}.rows{max-height:370px}.panel,.legendbox{padding:16px}.metric{padding:14px}.metrics{gap:8px}.legendbox{gap:10px}}
+@media(max-width:580px){.metrics{grid-template-columns:1fr}.metric{display:grid;grid-template-columns:1fr 1fr;align-items:center;padding:10px 14px}.number{grid-column:2;grid-row:1 / 3;font-size:21px;line-height:1.3}.selectors{gap:10px}.selectors label{width:100%;justify-content:space-between}.selectors label select{flex:1}.selectors button{order:3;font-size:13px;min-height:30px}.row,.rowhead{grid-template-columns:21px 60px minmax(33px,1fr) minmax(72px,auto);gap:5px}.row .op,.num{font-size:12px}td,th{font-size:13px;padding:8px 3px}}
+@media print{body{background:white}.layout{display:block}.rows{max-height:none}.details{position:static}.row{break-inside:avoid}.bar{print-color-adjust:exact}.tools,nav,button#reset{display:none}}
+.wave{margin-top:18px}.wave h2{margin-bottom:4px}.wave svg{width:100%;height:auto;display:block;margin:12px 0 0}
+.wave .legend{gap:8px 18px}.wave input{width:100%;accent-color:var(--b);cursor:pointer}
+.wave .tools{gap:8px;margin:8px 0}.wave .tools button{min-height:32px;font-size:13px;padding:4px 9px}
+.wave-read{display:flex;flex-wrap:wrap;gap:6px 22px;align-items:center;background:#f1f6f6;padding:14px;border-radius:8px}
+.wave .small{max-width:940px}.wave .wave-read b{font-family:Consolas,monospace;font-size:17px}
+@media (max-width:580px){.wave svg{min-width:660px}.wavebox{overflow:auto}}
+</style>
+</head>
+<body>
+<main>
+<header><div><div class="eyebrow">KV260 · V21 · MobileNetV2 INT8 · RTL 仿真</div>
+<h1>一帧里的 48 个节点</h1>
+<p class="small">同一份 256 × 256 测试向量 · 387 个包 · 19 项整数分数和最大值索引均已核对</p>
+</div><nav><a href="COMPARE.md">统计说明</a><a href="node_comparison.csv">逐节点 CSV</a><a href="../../09_Vivado_Project/ROUTE_AUDIT.md">时序与资源</a></nav></header>
+<section class="legendbox" aria-label="对照版本">
+<div class="selectors">
+<label><i class="swatch"></i>参考<select id="a" aria-label="参考版本"></select></label>
+<button id="swap" type="button" aria-label="交换两个版本">⇄ 交换</button>
+<label><i class="swatch b"></i>对照<select id="b" aria-label="对照版本"></select></label>
+</div>
+<div id="route" class="selector-state"></div>
+</section>
+<section id="metrics" class="metrics" aria-label="整帧仿真指标" aria-live="polite"></section>
+<div class="layout">
+<section class="panel">
+<div class="line"><h2>逐节点对比</h2><button id="reset" type="button">恢复默认对比</button></div>
+<div class="legend" id="legend"></div>
+<div class="tools">
+<select id="measure" aria-label="比较指标"><option value="0">时钟周期</option><option value="1">有效 DDR 字节</option><option value="2">输出阻塞周期</option></select>
+<select id="order" aria-label="排列顺序"><option value="saved">按节省量</option><option value="sequence">按执行顺序</option><option value="value">按对照值</option></select>
+</div>
+<div class="rowhead"><span>序号</span><span>算子</span><span>同一比例尺</span><span class="right">对照值 / 节省</span></div>
+<div id="rows" class="rows"></div>
+</section>
+<aside class="panel details" id="details" aria-live="polite"></aside>
+</div>
+<section class="panel wave" id="wave" hidden>
+<div class="line"><h2>反压怎样传回上一级</h2><a id="tracefile" href="#">逐拍记录 CSV</a></div>
+<p class="small" id="tracescope"></p>
+<div class="legend"><span><i class="swatch"></i>PW 逐点输出 FIFO · 28 项限流</span><span><i class="swatch b"></i>DW 深度卷积输出 FIFO · 36 项限流</span></div>
+<div class="wavebox"><svg id="signal" viewBox="0 0 1080 214" role="img" aria-label="两级 FIFO 在连续 256 个周期的占用变化"></svg></div>
+<input id="sample" type="range" min="0" max="255" step="1" value="0" aria-label="移动到指定周期">
+<div class="tools" id="marks"></div>
+<div id="waveinfo" class="wave-read" aria-live="polite"></div>
+<p class="small" style="margin-top:12px">每个点显示上升沿更新前的队列深度。达到阈值后，已经进入流水线的数据仍会到达，所以队列需要预留空间。移动滑块或选择上方事件，观察出口恢复后，前端如何逐步恢复取数。</p>
+</section>
+<footer class="panel">
+<details open><summary>这些数字能回答什么问题</summary>
+<p>数据来自 XSim 中的单帧 RTL 仿真。48 个节点分别对应调度器记录的完成事件，其中 16 处逐点卷积与深度卷积已在同一条流水线中执行。选择左侧节点可查看计算和搬运量。整帧周期比 48 行之和多 1 拍，用于锁存完成状态。</p>
+<p>每个传输字为 32 位。有效 DDR 字节只统计有效的读写字节，未加入 AXI 对齐填充。核心活跃、出口阻塞、读写活动可能重叠，不能相加推导时延。这里不含 ARM 和应用时间，实际 FPS 需另看板上计时。</p>
+</details>
+</footer>
+<noscript>请使用支持 JavaScript 的浏览器，或直接查阅同目录下的 CSV 文件。</noscript>
+</main>
+<script type="application/json" id="data">@@DATA@@</script>
+<script>
+'use strict';
+// 数据全部来自随页保存的已核验计数。没有网络请求，也不接受 URL 注入的内容。
+const $ = id => document.getElementById(id);
+const {groups,values} = JSON.parse($('data').textContent);
+const names = Object.keys(values);
+const n = x => x.toLocaleString('en-US');
+const label = name => name.toUpperCase().replace('_',' · ');
+const simple = title => ({GlobalAveragePool:'GAP', Gemm:'FC'}[title] || title);
+const nodeId = i => String(i).padStart(2,'0');
+const changeStyle = x => x>0?'gain':x<0?'loss':'even';
+const fmt = x => (x>0?'+':x<0?'−':'')+n(Math.abs(x));
+const pct = (a,b) => a===b?'持平': a===0?'新增 '+n(b):(b<a?'减少 ':'增加 ')+(100*Math.abs(a-b)/a).toFixed(2)+'%';
+const routed = key => values[key].route;
+const sourceText = key => '<b>'+label(key)+'</b>　'+(routed(key)?
+    '已布线 · WNS '+routed(key).wns.toFixed(3)+' ns · '+routed(key).dsp+' DSP':'RTL 仿真通过 · 未列入布线交付');
+const choices = names.map(key=>'<option value="'+key+'">'+label(key)+'</option>').join('');
+$('a').innerHTML = choices;
+$('b').innerHTML = choices;
+let selected = 0;
+function metric(title, a, b) {
+    return '<div class="metric"><h3>'+title+'</h3><div class="number">'+n(b)+
+      '<span class="'+changeStyle(a-b)+'">'+pct(a,b)+'</span></div>'+
+      '<small>参考值 '+n(a)+'</small></div>';
+}
+function context() {
+    const left=$('a').value, right=$('b').value;
+    const a=values[left], b=values[right], m=Number($('measure').value);
+    return {left,right,a,b,m};
+}
+function orderRows(a,b,m,order) {
+    const rows=groups.map(g=>({i:g.id,a:a.nodes[g.id][m],b:b.nodes[g.id][m]}));
+    if(order==='saved') rows.sort((x,y)=>(y.a-y.b)-(x.a-x.b)||x.i-y.i);
+    if(order==='value') rows.sort((x,y)=>y.b-x.b||x.i-y.i);
+    return rows;
+}
+function explain(i,x,y) {
+    if(!y[1]&&x[1]) return '这一节点的有效 DDR 访问已降到 0。查看下方核心收发字数，仍可看到片上数据的交接。';
+    if([3,8,16,35].includes(i)) return '这四个节点使用步长 2 的深度卷积。从 P16 开始的双像素版本可一次把两个相邻像素交给行缓存，再取三行建立卷积窗口。';
+    const notes={
+      'PW':'逐点卷积同时跨多个输入通道累加。分区越多，越需要关注尾组填充、权重供数与输出排空。',
+      'PW+DW':'扩展与深度卷积共享片上 FIFO。步长 1 会消耗每一个输入位置，增加逐点计算能力后仍可能受输出速率限制。',
+      'DW':'每通道独立提取空间特征。先看行缓存推进和出口停顿，再检查相邻节点的读写归属。',
+      'Stem':'首层普通卷积需要图像分块和边界补零。外存地址按实际有效字节统计，分块重读计入传输量。',
+      'Add':'残差相加前先按各自尺度处理。A16 在对齐的 Q14 包中同时读两路，最后仍保留原舍入与限幅。',
+      'GlobalAveragePool':'每个通道完成空间求和再均值化。这个节点没有逐点矩阵运算。',
+      'Gemm':'分类尾部给出 19 个 INT32 分数和 1 个最大值索引，共 80 字节。'
+    };
+    return notes[groups[i].title]||'可对照本节点的读写量和核心活跃周期，进一步定位时间差异。';
+}
+function focusNode(i) {
+    const {left,right,a,b,m}=context();
+    selected=i;
+    document.querySelectorAll('#rows button').forEach(row=>row.setAttribute('aria-pressed',String(Number(row.dataset.index)===i)));
+    const g=groups[i], x=a.nodes[i], y=b.nodes[i];
+    const stats=['节点周期','有效 DDR 字节','出口阻塞周期','发包数','核心活跃周期','DDR 读字数','DDR 写字数','核心输入字数','核心输出字数'];
+    const detail=stats.map((name,k)=>'<tr><td>'+name+'</td><td>'+n(x[k])+'</td><td>'+n(y[k])+'</td></tr>').join('');
+    $('details').innerHTML='<div class="line"><span class="eyebrow">节点 '+nodeId(i)+' / 47</span>'+
+       '<span class="'+changeStyle(x[m]-y[m])+'">'+pct(x[m],y[m])+'</span></div>'+
+       '<div class="focus">'+simple(g.title)+'</div><div class="small">'+g.nodes.replace('+',' + ')+' · '+n(g.mac)+' 个有效 MAC</div>'+
+       '<div class="detail-note">'+explain(i,x,y)+'</div>'+
+       '<table><thead><tr><th>指标</th><th>'+label(left)+'</th><th>'+label(right)+'</th></tr></thead><tbody>'+detail+'</tbody></table>'+
+       '<div class="small">此节点占对照整帧 '+(100*y[0]/b.cycles).toFixed(2)+'% 的周期。相对参考值节省 '+fmt(x[0]-y[0])+' 拍。</div>';
+}
+function draw(changeSelection=true) {
+    const {left,right,a,b,m}=context();
+    $('route').innerHTML=sourceText(left)+'<br>'+sourceText(right);
+    $('legend').innerHTML='<span><i class="swatch"></i>'+label(left)+'</span><span><i class="swatch b"></i>'+label(right)+
+       '</span><span class="tag">RTL 仿真</span>';
+    $('metrics').innerHTML=metric('整帧时钟周期',a.cycles,b.cycles)+metric('有效 DDR 字节 / 帧',a.ddr,b.ddr)+
+       metric('核心输出阻塞周期',a.stall,b.stall);
+    const rows=orderRows(a,b,m,$('order').value);
+    const max=Math.max(1,...rows.map(r=>Math.max(r.a,r.b)));
+    const bar=(x,cl)=>'<i class="bar '+cl+'" style="width:'+(100*x/max).toFixed(4)+'%"></i>';
+    $('rows').innerHTML=rows.map(r=>{
+        const g=groups[r.i], saved=r.a-r.b;
+        return '<button type="button" class="row" data-index="'+r.i+'" aria-label="节点 '+r.i+' '+g.title+'，参考 '+n(r.a)+'，对照 '+n(r.b)+'">'+
+           '<span class="id">'+nodeId(r.i)+'</span><span class="op">'+simple(g.title)+'</span>'+
+           '<span class="track">'+bar(r.a,'a')+bar(r.b,'b')+'</span><span class="num">'+n(r.b)+
+           '<small class="'+changeStyle(saved)+'">'+fmt(saved)+'</small></span></button>';
+    }).join('');
+    document.querySelectorAll('#rows button').forEach(row=>row.addEventListener('click',()=>focusNode(Number(row.dataset.index))));
+    $('rows').scrollTop=0;
+    focusNode(changeSelection?rows[0].i:selected);
+}
+function reset() {
+    $('a').value='h100';
+    // 默认展示已完成整帧仿真的最低周期版本。是否完成实现由上方的状态单独说明。
+    $('b').value=names.slice().sort((x,y)=>values[x].cycles-values[y].cycles)[0];
+    $('order').value='saved'; $('measure').value='0';
+    draw();
+}
+for (const item of ['a','b','measure','order']) $(item).addEventListener('change',()=>draw());
+$('swap').addEventListener('click',()=>{
+    const temp=$('a').value; $('a').value=$('b').value; $('b').value=temp; draw();
+});
+$('reset').addEventListener('click',reset);
+reset();
+
+// 独立反压试验。固定来源，避免切换整帧版本时把另一个版本的控制轨迹当作当前结果。
+function drawTrace(trace) {
+    if (!trace) return;
+    $('wave').hidden=false;
+    const rows=trace.rows, coord=i=>48+1000*i/255, ordinate=n=>172-2.5*n;
+    $('tracescope').textContent=label(trace.profile)+' 独立计算核试验 · 第 '+rows[0].packet+' 号包 · 固定连续 256 拍 · 不随上方整帧版本切换';
+    $('tracefile').href=trace.file;
+    const line=(x1,y1,x2,y2,color,more='')=>'<line x1="'+x1+'" x2="'+x2+'" y1="'+y1+'" y2="'+y2+'" stroke="'+color+'" '+more+'/>';
+    const txt=(x,y,s)=>'<text x="'+x+'" y="'+y+'" font-size="13" fill="#4d6575" text-anchor="middle">'+s+'</text>';
+    const curve=(key,color)=>'<polyline fill="none" stroke="'+color+'" stroke-width="2.4" stroke-linejoin="round" points="'+
+       rows.map((r,i)=>coord(i).toFixed(2)+','+ordinate(r[key])).join(' ')+'"/>';
+    const grid=[0,16,32,48,64].map(n=>line(48,ordinate(n),1048,ordinate(n),'#d4e1e4')+txt(22,ordinate(n)+4,n)).join('')+
+       [0,64,128,192,255].map(i=>txt(coord(i),198,rows[i].cycle)).join('');
+    const base=grid+line(48,ordinate(28),1048,ordinate(28),'#697f9d','stroke-dasharray="6 5"')+
+       line(48,ordinate(36),1048,ordinate(36),'#007668','stroke-dasharray="6 5"')+
+       curve('pw','#697f9d')+curve('dw','#007668');
+    function update(i) {
+        const r=rows[i], x=coord(i);
+        $('sample').value=i;
+        $('signal').innerHTML=base+line(x,4,x,179,'#14263a','stroke-width="1.5"')+
+          ['pw','dw'].map(k=>'<circle cx="'+x+'" cy="'+ordinate(r[k])+'" r="4" fill="#14263a" stroke="white" stroke-width="1.4"/>').join('');
+        const tokens=[['周期',r.cycle],['PW 队列',r.pw],['DW 队列',r.dw],['出口 ready',r.ready],['窗口 step',r.step],['逐点发射 rd9',r.rd9]];
+        $('waveinfo').innerHTML=tokens.map(v=>'<span>'+v[0]+'　<b>'+v[1]+'</b></span>').join('');
+    }
+    const nextDW=rows.findIndex(r=>r.step===1);
+    const marks=[
+        [0,'DW 开始限流'],[rows.findIndex(r=>r.pw>=28),'两级限流'],
+        [rows.findIndex(r=>r.dw_pop===1),'出口恢复出队'],[nextDW,'窗口恢复推进'],
+        [rows.findIndex((r,i)=>i>nextDW && r.rd9===1),'逐点恢复发射']];
+    $('marks').innerHTML=marks.filter(v=>v[0]>=0).map(v=>'<button type="button" data-index="'+v[0]+'">'+v[1]+'</button>').join('');
+    document.querySelectorAll('#marks button').forEach(b=>b.addEventListener('click',()=>update(Number(b.dataset.index))));
+    $('sample').addEventListener('input',()=>update(Number($('sample').value)));
+    update(0);
+}
+drawTrace(JSON.parse($('data').textContent).trace);
+
+</script>
+</body>
+</html>

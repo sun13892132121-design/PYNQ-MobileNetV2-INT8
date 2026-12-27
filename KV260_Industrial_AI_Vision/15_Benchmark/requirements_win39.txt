@@ -1,0 +1,13 @@
+numpy==1.23.5
+matplotlib==3.7.2
+Pillow==10.4.0
+contourpy==1.2.1
+cycler==0.12.1
+fonttools==4.55.3
+kiwisolver==1.4.7
+packaging==24.2
+pyparsing==3.0.9
+python-dateutil==2.9.0.post0
+six==1.17.0
+importlib-resources==6.5.2
+zipp==3.21.0

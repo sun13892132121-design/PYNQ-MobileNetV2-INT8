@@ -1,0 +1,15 @@
+# Model manifests pin LF source bytes for local builds and offline reproduction.
+*.py text eol=lf
+*.c text eol=lf
+*.sh text eol=lf
+*.lock text eol=lf
+*.md text eol=lf
+*.json -text
+*.csv -text
+*.gz binary
+*.onnx binary
+*.pt binary
+*.xmodel binary
+*.npz binary
+*.npy binary
+*.zip binary

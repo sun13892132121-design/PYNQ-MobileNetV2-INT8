@@ -1,0 +1,230 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>V21 源码导读 · KV260</title>
+<style>
+*{box-sizing:border-box}
+:root{--deep:#0a3140;--heading:#102b3b;--muted:#506678;--line:#d7e3e7;--sea:#036e70;--bg:#f5f8f8;--pale:#e4f3f3}
+body{margin:0;color:var(--heading);background:var(--bg);font:15px/1.65 "Microsoft YaHei UI","PingFang SC",system-ui,sans-serif}
+button,input,select{font:inherit;color:inherit}
+button,select,summary{cursor:pointer}
+a{color:var(--sea);text-underline-offset:4px}
+button{border:1px solid var(--line);border-radius:7px;background:#fff;padding:5px 12px;font-weight:600}
+button:hover{background:var(--pale)}
+button:disabled{opacity:.46;cursor:default}
+:focus-visible{outline:3px solid #eb922d;outline-offset:3px}
+header{background:var(--deep);color:white}
+header .bar{max-width:1840px;margin:auto;display:flex;align-items:center;justify-content:space-between;gap:20px;padding:18px 30px;flex-wrap:wrap}
+h1{font-size:21px;letter-spacing:.025em;margin:0;line-height:1.35}
+header a{color:#d1e9ed;font-size:14px}
+header nav{display:flex;gap:20px;flex-wrap:wrap}
+.layout{max-width:1840px;margin:auto;display:grid;grid-template-columns:242px minmax(0,1fr);align-items:start;gap:29px;padding:24px 30px}
+aside{position:sticky;top:12px;max-height:calc(100vh - 30px);display:flex;flex-direction:column;padding:0 11px 14px 0}
+aside input{flex:none}
+#menu{min-height:0;overflow-y:auto;scrollbar-width:thin;overscroll-behavior:contain}
+input{width:100%;padding:8px 12px;border:1px solid #bdcfd6;border-radius:8px;background:#fff}
+aside h2{font-size:13px;margin:18px 9px 5px;color:var(--muted);font-weight:700;letter-spacing:.045em}
+aside button{display:flex;align-items:baseline;gap:10px;width:100%;text-align:left;border:0;background:transparent;padding:7px 9px;font-size:14px;font-weight:500}
+aside button span{font:12px ui-monospace,Consolas,monospace;color:var(--muted)}
+aside button[aria-current=page]{background:var(--deep);color:white;font-weight:700}
+aside button[aria-current=page] span{color:#89e1d3}
+main{min-width:0}
+.row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.spread{justify-content:space-between}
+#label{font-size:13px;color:var(--sea);font-weight:700}
+#heading{font-size:clamp(24px,2.35vw,36px);line-height:1.3;margin:10px 0}
+#lecture{margin:0 0 16px;max-width:80em;font-size:16px}
+.chooser{margin:8px 0 12px}
+select{background:#fff;padding:5px 10px;border-radius:7px;border:1px solid #a8c1ca;font-weight:700}
+#scope{color:var(--muted);font-size:13px}
+.deck{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;margin:10px 0 18px}
+article{border:1px solid var(--line);background:white;border-radius:10px;overflow:hidden;min-width:0}
+article .meta{padding:12px 14px 10px}
+article strong{font-size:18px}
+article .row{gap:6px 12px}
+.pill{display:inline-block;border-radius:5px;background:var(--pale);padding:1px 7px;color:#015555;font-size:12px;font-weight:700}
+.old{background:#edf0f3;color:var(--muted)}
+a.file{display:block;margin-top:3px;font:13px/1.6 Consolas,monospace;word-break:break-all}
+pre{padding:10px 0;margin:0;background:#0d2634;color:#f4f8fc;font:13px/1.72 Consolas,"Cascadia Mono","Microsoft YaHei UI",monospace;overflow:auto;tab-size:2}
+pre code{display:block;min-width:max-content}
+pre .codeLine{display:block;padding-right:14px}
+pre .num{display:inline-block;user-select:none;width:50px;text-align:right;padding-right:12px;color:#91acbf}
+.deck[data-wrap=yes] pre code{min-width:0}
+.deck[data-wrap=yes] pre .codeLine{white-space:pre-wrap;overflow-wrap:anywhere;position:relative;padding-left:50px}
+.deck[data-wrap=yes] pre .num{position:absolute;left:0;top:0}
+#wrap{width:auto;accent-color:var(--sea)}
+@media(max-width:740px){.deck[data-wrap=yes] pre .codeLine{padding-left:38px}}
+pre .spot{background:#154858;box-shadow:inset 3px 0 #64debe;color:#fff}
+pre .spot .num{color:#a8f7e3}
+pre .comment{color:#91d9cb}
+pre .kw{color:#ffda9e}
+article footer{padding:9px 14px;color:var(--muted);font-size:12px;background:#fff}
+details{background:#fff;border:1px solid var(--line);border-radius:10px;padding:14px 17px}
+summary{font-weight:700;font-size:16px}
+summary span{color:var(--sea);font-size:13px;margin-right:10px}
+details p{margin:8px 0 0}
+.hint{margin-top:16px;color:var(--muted);font-size:13px}
+@media(max-width:1180px){.layout{grid-template-columns:200px minmax(0,1fr);padding:20px;gap:18px}.deck{grid-template-columns:100%}aside button{font-size:13px;gap:7px}}
+@media(max-width:740px){header .bar{gap:10px;padding:16px}header nav{gap:13px}.layout{display:block;padding:12px 14px}aside{position:relative;max-height:168px;top:0;padding:0 0 10px;border-bottom:1px solid var(--line);margin-bottom:16px}aside h2{margin:10px 8px 3px}.row{gap:6px}#lecture{font-size:15px}pre{font-size:12px}pre .num{width:38px}details{padding:10px}.deck{gap:14px}}
+@media print{aside,header nav,button,.chooser{display:none}.layout{display:block;padding:0}.deck{grid-template-columns:100%}article{break-inside:avoid}pre,pre .kw,pre .comment,pre .spot{white-space:pre-wrap;overflow-wrap:anywhere;background:white;color:black}pre code{min-width:0}}
+</style>
+</head>
+<body>
+<header><div class="bar">
+<h1>KV260 · V21 源码导读</h1>
+<nav><a href="../../10_Simulation/results/RTL_COMPARE.html">48 节点仿真</a><a href="V21_优化逐项复核.md">优化复核</a><a href="../../09_Vivado_Project/CLOCK_AUDIT.md">时钟依据</a></nav>
+</div></header>
+<div class="layout">
+<aside>
+<input id="search" type="search" aria-label="搜索主题或信号" placeholder="搜索主题、文件或信号">
+<nav id="menu" aria-label="源码主题"></nav>
+</aside>
+<main>
+<div class="row spread"><span id="label"></span>
+<div class="row"><button id="back">上一个</button><button id="forward">下一个</button></div></div>
+<h2 id="heading" aria-live="polite"></h2>
+<p id="lecture"></p>
+<div class="row chooser">
+<label>左侧 <select id="a"></select></label>
+<button id="swap" aria-label="交换左右版本">⇄</button>
+<label>右侧 <select id="b"></select></label>
+<button id="restore">推荐对比</button>
+<label><input type="checkbox" id="wrap" checked> 自动换行</label>
+<span id="scope"></span>
+</div>
+<section id="source" data-wrap="yes" class="deck" aria-label="带有行号的源代码"><article id="left"></article><article id="right"></article></section>
+<details id="quiz"><summary><span>面试追问</span><b id="question"></b></summary><p id="answer"></p></details>
+<p class="hint">点击追问展开参考答案。推荐对比按改动前后选择，换版本可以对照同一处信号。文件路径指向当前归档的 RTL 快照。行号取自源码，构建中写入的频率专用标识以项目准入卡为准。</p>
+</main>
+</div>
+<script type="application/json" id="data">@@SOURCE_TOUR@@</script>
+<script>
+'use strict';
+const $=id=>document.getElementById(id);
+const state=JSON.parse($('data').textContent);
+const topics=state.lessons;
+let current=0;
+const n2=x=>String(x).padStart(2,'0');
+const add=(parent,tag,txt='',cls='')=>{
+  const el=document.createElement(tag);
+  el.textContent=txt;
+  if(cls) el.className=cls;
+  parent.appendChild(el);
+  return el;
+};
+function filterMenu(){
+  const key=$('search').value.trim().toLowerCase();
+  const menu=$('menu');
+  menu.replaceChildren();
+  let last='',matches=0;
+  topics.forEach((q,i)=>{
+    if(key){
+      const text=[q.section,q.title,q.lesson,q.question,q.answer,q.unit+'.v',q.added||'',
+        ...Object.values(q.samples).map(r=>state.text[r.text_id])].join(' ').toLowerCase();
+      if(!text.includes(key))return;
+    }
+    if(last!==q.section){last=q.section;add(menu,'h2',last)}
+    const btn=add(menu,'button');
+    add(btn,'span',n2(i+1));
+    add(btn,'b',q.title).style.fontWeight='inherit';
+    if(i===current)btn.setAttribute('aria-current','page');
+    btn.onclick=()=>choose(i);
+    matches++;
+  });
+  if(!matches)add(menu,'p','没有匹配项。可试试 MAC、FIFO 或量化。','hint');
+}
+function verilog(row,line){
+  const cut=line.indexOf('//');
+  const source=cut<0?line:line.slice(0,cut);
+  let i=0;
+  for(const m of source.matchAll(/\b(?:always|if|else|posedge|begin|end|reg|wire|assign|signed|generate|for|case|module|input|output|localparam)\b/g)){
+    add(row,'span',source.slice(i,m.index));
+    add(row,'span',m[0],'kw');
+    i=m.index+m[0].length;
+  }
+  add(row,'span',source.slice(i));
+  if(cut>=0)add(row,'span',line.slice(cut),'comment');
+}
+function pane(id,tag,item){
+  const found=item.samples[tag];
+  const card=$(id);
+  card.replaceChildren();
+  const meta=add(card,'div','','meta');
+  const r=add(meta,'div','','row');
+  add(r,'strong',tag.toUpperCase());
+  let detail=found.previous?'改动之前':item.added?'包含 '+item.added.toUpperCase()+' 的改动':'对应位置';
+  add(r,'span',detail,'pill'+(found.previous?' old':''));
+  const link=add(meta,'a',found.path+' · '+found.first+'–'+found.last+' 行','file');
+  link.href='../'+found.path+'#L'+found.row;
+  link.title='定位到第 '+found.row+' 行。若浏览器不支持行号，请按此位置在编辑器打开。';
+  const pre=add(card,'pre');pre.tabIndex=0;
+  pre.setAttribute('aria-label',tag+' 源码第 '+found.first+' 至 '+found.last+' 行');
+  const code=add(pre,'code');
+  state.text[found.text_id].split('\n').forEach((line,i)=>{
+    const num=i+found.first;
+    const row=add(code,'span','','codeLine'+(num===found.row?' spot':''));
+    add(row,'span',num,'num');
+    verilog(row,line);
+  });
+  const foot=add(card,'footer','定位行 '+found.row+' · 文件 SHA-256 '+state.fingerprints[found.path].slice(0,12)+'…');
+  foot.title=state.fingerprints[found.path];
+}
+function show(){
+  const q=topics[current],a=$('a').value,b=$('b').value;
+  pane('left',a,q);pane('right',b,q);
+  $('scope').textContent=q.samples[a].text_id===q.samples[b].text_id?'两个片段逐行相同':'高亮行标出两版的对应信号';
+  $('label').textContent=n2(current+1)+' / '+topics.length+'　'+q.section;
+  $('heading').textContent=q.title;
+  $('lecture').textContent=q.lesson;
+  $('question').textContent=q.question;
+  $('answer').textContent=q.answer;
+  $('back').disabled=current===0;
+  $('forward').disabled=current===topics.length-1;
+  const key='#'+(current+1)+'-'+a+'-'+b;
+  if(location.hash!==key){try{history.replaceState(null,'',key)}catch{ /* 某些本地预览器不允许更新地址栏。 */ }}
+}
+function choose(i,left,right){
+  if(i<0||i>=topics.length||!Number.isInteger(i))i=0;
+  current=i;
+  const q=topics[i];
+  $('a').value=state.tags.includes(left)?left:q.compare[0];
+  $('b').value=state.tags.includes(right)?right:q.compare[1];
+  $('quiz').open=false;
+  filterMenu();
+  show();
+  followSelection();
+}
+function followSelection(){
+  const menu=$('menu');
+  const btn=menu.querySelector('[aria-current=page]');
+  if(btn){
+    const box=btn.getBoundingClientRect(),frame=menu.getBoundingClientRect();
+    if(box.bottom>frame.bottom)menu.scrollTop+=Math.ceil(box.bottom-frame.bottom);
+    else if(box.top<frame.top)menu.scrollTop-=Math.ceil(frame.top-box.top);
+  }else{
+    menu.scrollTop=0;
+  }
+}
+function navigate(){
+  const fields=location.hash.slice(1).split('-');
+  choose(Number(fields[0])-1,fields[1],fields[2]);
+}
+for(const id of ['a','b']){
+  for(const tag of state.tags)add($(id),'option',tag.toUpperCase()).value=tag;
+  $(id).onchange=show;
+}
+$('back').onclick=()=>choose(current-1);
+$('forward').onclick=()=>choose(current+1);
+$('restore').onclick=()=>choose(current);
+$('swap').onclick=()=>choose(current,$('b').value,$('a').value);
+$('search').oninput=()=>{filterMenu();followSelection()};
+$('wrap').onchange=()=>$('source').setAttribute('data-wrap',$('wrap').checked?'yes':'no');
+window.addEventListener('hashchange',navigate);
+window.addEventListener('resize',followSelection);
+navigate();
+</script>
+</body>
+</html>
